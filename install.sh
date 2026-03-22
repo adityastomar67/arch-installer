@@ -23,7 +23,7 @@ _fetch() {
 
 # Download modules and packages if missing
 for mod in ui.sh disk.sh system.sh packages.sh tui.sh; do
-    [[ -f $mod ]] || _fetch "https://raw.githubusercontent.com/adityastomar67/arch-installer/refs/heads/main/src/$mod" "$mod"
+    [[ -f $mod ]] || _fetch "https://raw.githubusercontent.com/adityastomar67/arch-installer/refs/heads/dev/src/$mod" "$mod"
 done
 
 # Load functions/variables into current shell for interactive steps
