@@ -1,284 +1,85 @@
 #!/usr/bin/env bash
-
-## --- color and output helpers ----------------------------------------------
-
-# Prefer tput when available for portability; otherwise fall back to ANSI escapes.
-# Colors can be disabled by setting NO_COLOR=1 or when stdout is not a tty.
-_colors_init() {
-    # detect whether we should use colors
-    if [[ -n "${NO_COLOR:-}" || ! -t 1 ]]; then
-        USE_COLORS=0
-    else
-        USE_COLORS=1
-    fi
-
-    # helper to get SGR sequence (tput if possible)
-    _tput() {
-        local cap="$1"
-        if command -v tput >/dev/null 2>&1; then
-            tput "$cap" 2>/dev/null || true
-        else
-            # fallback mapping for common capabilities when tput missing
-            case "$cap" in
-                bold) printf '\033[1m' ;;
-                smul) printf '\033[4m' ;;   # underline
-                rev)  printf '\033[7m' ;;
-                setaf) ;; # handled below with color number
-            esac
-        fi
-    }
-
-    # use tput setaf/setab if available, otherwise default ANSI codes
-    if command -v tput >/dev/null 2>&1; then
-        CLR_RESET="$(_tput sgr0)"
-        CLR_BOLD="$(_tput bold)"
-        CLR_UNDER="$(_tput smul)"
-        CLR_RED="$(_tput setaf 1)"
-        CLR_GREEN="$(_tput setaf 2)"
-        CLR_YELLOW="$(_tput setaf 3)"
-        CLR_BLUE="$(_tput setaf 4)"
-        CLR_PURPLE="$(_tput setaf 5)"
-        CLR_WHITE="$(_tput setaf 7)"
-        CLR_TAN="$CLR_YELLOW"   # tput doesn't give tan; reuse yellow
-        CLR_BRIGHT_GREEN="$(printf '%b' "${CLR_BOLD}${CLR_GREEN}")"
-    else
-        # ANSI fallback
-        CLR_RESET='\033[0m'
-        CLR_BOLD='\033[1m'
-        CLR_UNDER='\033[4m'
-        CLR_RED='\033[0;31m'
-        CLR_GREEN='\033[1;32m'
-        CLR_YELLOW='\033[0;33m'
-        CLR_BLUE='\033[0;34m'
-        CLR_PURPLE='\033[0;35m'
-        CLR_WHITE='\033[0;37m'
-        CLR_TAN="$CLR_YELLOW"
-        CLR_BRIGHT_GREEN="${CLR_BOLD}${CLR_GREEN}"
-    fi
-
-    # If colors are disabled, make all sequences empty
-    if (( USE_COLORS == 0 )); then
-        CLR_RESET=''
-        CLR_BOLD=''
-        CLR_UNDER=''
-        CLR_RED=''
-        CLR_GREEN=''
-        CLR_YELLOW=''
-        CLR_BLUE=''
-        CLR_PURPLE=''
-        CLR_WHITE=''
-        CLR_TAN=''
-        CLR_BRIGHT_GREEN=''
-    fi
-
-    # Export short, friendly names to match your prior variables (but corrected)
-    WHITE="${CLR_WHITE}"
-    PURPLE="${CLR_PURPLE}"
-    RED="${CLR_RED}"
-    GREEN="${CLR_GREEN}"
-    BRIGHT_GREEN="${CLR_BRIGHT_GREEN}"
-    TAN="${CLR_TAN}"
-    YELLOW="${CLR_YELLOW}"
-    BLUE="${CLR_BLUE}"
-    BOLD="${CLR_BOLD}"
-    UNDERLINE="${CLR_UNDER}"
-    RESET="${CLR_RESET}"
-
-    # associative map for programmatic access (Bash 4+)
-    if declare -p COLORS >/dev/null 2>&1; then :; fi
-    declare -gA COLORS=(
-        [white]="$WHITE" [purple]="$PURPLE" [red]="$RED" [green]="$GREEN"
-        [bright_green]="$BRIGHT_GREEN" [tan]="$TAN" [yellow]="$YELLOW"
-        [blue]="$BLUE" [bold]="$BOLD" [underline]="$UNDERLINE" [reset]="$RESET"
-    )
-}
-
-# Call init early so variables exist
-_colors_init
-
-# Print a colored message: colorize "green" "text"
-colorize() {
-    local color="$1"; shift
-    local text="$*"
-    local seq="${COLORS[$color]:-}"
-    printf "%b%s%b\n" "${seq}" "${text}" "${RESET}"
-}
-
-# Common helpers
-_info()    { colorize purple "$@"; }   # neutral info
-_success() { colorize green "$@"; }
-_warn()    { colorize yellow "Warning: $*"; }
-_error()   { colorize red "Error: $*"; >&2; }
-
-# Examples:
-# _info "This is an info line"
-# _warn "This partition will be erased"
-# _error "Bad selection" && exit 1
-
-# ---------------- helpers for device selection ------------------------------
-# list devices via lsblk in a nice, parseable way (name + rest)
-_list_devices() {
-    local  ="$1"
-    if [[ "$type" == "disk" ]]; then
-        lsblk -dn -o NAME,SIZE,MODEL 2>/dev/null | sed 's/  */ /g'
-    else
-        lsblk -dn -o NAME,SIZE,MOUNTPOINT 2>/dev/null | sed 's/  */ /g'
-    fi
-}
-
-# choose_partition "prompt" type(disk|part) allow_none(yes|no)
-choose_partition() {
-    local prompt="$1"; local type="$2"; local allow_none="${3:-no}"
-    local -a raw
-    mapfile -t raw < <(_list_devices "$type")
-    if ((${#raw[@]} == 0)); then
-        _warn "No devices found for type: $type"
-        return 1
-    fi
-
-    # build labelled options
-    local -a opts=()
-    for line in "${raw[@]}"; do
-        local name="${line%% *}"
-        local rest="${line#${name}}"
-        rest="${rest#" "}"
-        opts+=("${name} — ${rest}")
-    done
-    if [[ "$allow_none" == "yes" ]]; then
-        opts+=("None")
-    fi
-
-    # PS3 must contain raw escape sequences (no newline) for colorized prompt
-    local ps3_prefix="${COLORS[purple]}"
-    local ps3_suffix="${COLORS[reset]}"
-    PS3="${ps3_prefix}${prompt}${ps3_suffix} "
-
-    local choice
-    select choice in "${opts[@]}"; do
-        if [[ -n "$choice" ]]; then
-            if [[ "$choice" == "None" ]]; then
-                echo "None"
-                return 0
-            fi
-            # return /dev/<name>
-            local dev="$(awk '{print $1}' <<<"$choice")"
-            echo "/dev/${dev}"
-            return 0
-        else
-            _warn "Invalid selection. Please choose a valid number."
-        fi
-    done
-}
-
 # ---------------- optimized setup_variables --------------------------------
 setup_variables() {
-    # show disks for root selection
-    # echo
-    _info "\nChoose the device you want to install Arch Linux on:"
-    _error "NOTE: The chosen device will be completely erased and all its data will be lost!"
-    # echo
-    _warn "\nAvailable disks:"
-    lsblk -dn -o NAME,SIZE,MODEL | sed 's/  */ /g'
-    echo
+    tui_init || exit 1
+
+    tui_msgbox "Welcome" "Welcome to the automated Arch Linux Installer!\n\nThis installer will format your chosen root device. Please proceed with caution."
+
+    _info "Gathering variables using TUI..."
 
     # Root device
     ROOT_DEVICE=""
-    ROOT_DEVICE="$(choose_partition "Select root disk (number):" disk no)" || {
-        _error "Failed to select a root device."; return 1
+    ROOT_DEVICE="$(choose_partition "Select the disk to install Arch Linux on:" disk no)" || {
+        _error "Failed to select a root device."; exit 1
     }
-    if [[ -z "$ROOT_DEVICE" ]]; then
-        _error "No root device selected. Aborting."
-        return 1
-    fi
     export ROOT_DEVICE
-    _success "Root device -> ${ROOT_DEVICE}"
 
     # Windows partition (optional)
-    header 2>/dev/null || true
-    _info "Choose your Windows partition to setup dual-boot (or choose None):"
-    WIN_CHOICE="$(choose_partition "Select Windows partition (number):" part yes)" || WIN_CHOICE="None"
+    WIN_CHOICE="$(choose_partition "Select Windows partition (if dual-booting):" part yes)" || WIN_CHOICE="None"
     if [[ "$WIN_CHOICE" == "None" || -z "$WIN_CHOICE" ]]; then
         unset WIN_DEVICE
-        _info "No Windows partition selected."
     else
-        WIN_DEVICE="$WIN_CHOICE"
-        export WIN_DEVICE
-        _success "Windows partition -> ${WIN_DEVICE}"
+        export WIN_DEVICE="$WIN_CHOICE"
     fi
 
     # Storage partition (optional)
-    header 2>/dev/null || true
-    _info "Choose an extra partition to use as Storage (or choose None):"
-    STRG_CHOICE="$(choose_partition "Select Storage partition (number):" part yes)" || STRG_CHOICE="None"
+    STRG_CHOICE="$(choose_partition "Select an extra partition for Storage:" part yes)" || STRG_CHOICE="None"
     if [[ "$STRG_CHOICE" == "None" || -z "$STRG_CHOICE" ]]; then
         unset STRG_DEVICE
-        _info "No storage partition selected."
     else
-        STRG_DEVICE="$STRG_CHOICE"
-        export STRG_DEVICE
-        _success "Storage partition -> ${STRG_DEVICE}"
+        export STRG_DEVICE="$STRG_CHOICE"
     fi
 
     # Username
-    header 2>/dev/null || true
     while true; do
-        read -rp "$(printf '%b' "${COLORS[purple]}Enter your username:${COLORS[reset]} ")" USR
-        if [[ -z "${USR:-}" ]]; then
-            _warn "Username cannot be empty."
+        USR=$(tui_input "User Setup" "Enter your username:" "")
+        if [[ $? -ne 0 ]]; then exit 1; fi
+        if [[ -z "$USR" ]]; then
+            tui_msgbox "Error" "Username cannot be empty."
             continue
         fi
         if [[ ! "$USR" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
-            _warn "Invalid username. Use lowercase letters, numbers, '-', '_' and start with a letter or underscore."
+            tui_msgbox "Error" "Invalid username. Use lowercase letters, numbers, '-', '_' and start with a letter or underscore."
             continue
         fi
         export USR
-        _success "Username -> ${USR}"
         break
     done
 
     # Password
     while true; do
-        printf "%b" "${COLORS[purple]}Enter your password:${COLORS[reset]} "
-        read -rs PASSWD; echo
-        printf "%b" "${COLORS[purple]}Re-enter your password:${COLORS[reset]} "
-        read -rs CONF_PASSWD; echo
-        if [[ "$PASSWD" != "$CONF_PASSWD" ]]; then
-            _warn "Passwords don't match. Try again."
+        PASSWD=$(tui_password "User Setup" "Enter your password:")
+        if [[ $? -ne 0 ]]; then exit 1; fi
+        CONF_PASSWD=$(tui_password "User Setup" "Re-enter your password:")
+        if [[ $? -ne 0 ]]; then exit 1; fi
+        if [[ "$PASSWD" != "$CONF_PASSWD" || -z "$PASSWD" ]]; then
+            tui_msgbox "Error" "Passwords don't match or are empty. Try again."
             continue
         fi
         if (( ${#PASSWD} < 6 )); then
-            _warn "Password must be at least 6 characters long."
+            tui_msgbox "Error" "Password must be at least 6 characters long."
             continue
         fi
         export PASSWD
-        _success "Password set."
         break
     done
 
     # Hostname
-    header 2>/dev/null || true
     while true; do
-        read -rp "$(printf '%b' "${COLORS[purple]}Enter this machine's hostname:${COLORS[reset]} ")" HOSTNAME
-        if [[ -z "${HOSTNAME:-}" ]]; then
-            _warn "Hostname cannot be empty."
-            continue
-        fi
-        export HOSTNAME
-        _success "Hostname -> ${HOSTNAME}"
-        break
-    done
-
-    # Dotfiles question
-    header 2>/dev/null || true
-    _info "Do you want to install dotfiles?:"
-    PS3="${COLORS[purple]}Choose (1-2): ${COLORS[reset]}"
-    select DOTFILES in "Yes" "No"; do
-        if [[ -n "${DOTFILES:-}" ]]; then
-            export DOTFILES
-            _success "Dotfiles -> ${DOTFILES}"
+        HOSTNAME=$(tui_input "System Setup" "Enter this machine's hostname:" "archlinux")
+        if [[ $? -ne 0 ]]; then exit 1; fi
+        if [[ -n "$HOSTNAME" ]]; then
+            export HOSTNAME
             break
         fi
     done
+
+    # Dotfiles
+    if tui_yesno "Dotfiles" "Do you want to run the automated dotfiles installer later?"; then
+        export DOTFILES="Yes"
+    else
+        export DOTFILES="No"
+    fi
 
     # Wifi detection
     WIFI="n"
@@ -286,54 +87,53 @@ setup_variables() {
         WIFI="y"
     fi
     export WIFI
-    _info "WiFi card detected: ${WIFI}"
 
-    # Desktop environment selection (ENVIRONMENTS must be defined)
-    header 2>/dev/null || true
-    if [[ -z "${ENVIRONMENTS[*]:-}" ]]; then
-        _error "ENVIRONMENTS array is empty. Define available DEs in ENVIRONMENTS before running."
-        return 1
+    # BTRFS
+    if tui_yesno "Filesystem" "Do you want to use BTRFS for the root filesystem? (Recommended for snapshots)"; then
+        export ROOT_FS="btrfs"
+    else
+        export ROOT_FS="ext4"
     fi
-    _info "Choose your desktop environment:"
-    PS3="${COLORS[purple]}Select DE (number): ${COLORS[reset]}"
-    PS3=$'\n> ' # restore a neutral PS3 for later prompts
-    select DE in "${ENVIRONMENTS[@]}"; do
-        if [[ -n "${DE:-}" ]]; then
-            export DE
-            _success "DE -> ${DE}"
-            break
-        else
-            _warn "Invalid selection."
-        fi
-    done
 
-    # ensure ENVIRONMENTS exists
+    # Encryption
+    if tui_yesno "Encryption" "Do you want to encrypt the root partition with LUKS?"; then
+        export ENCRYPT_LUKS="yes"
+        while true; do
+            LUKS_PASS=$(tui_password "Encryption" "Enter LUKS encryption passphrase:")
+            if [[ $? -ne 0 ]]; then exit 1; fi
+            CONF_LUKS=$(tui_password "Encryption" "Re-enter LUKS passphrase:")
+            if [[ $? -ne 0 ]]; then exit 1; fi
+            if [[ "$LUKS_PASS" != "$CONF_LUKS" || -z "$LUKS_PASS" ]]; then
+                tui_msgbox "Error" "Passwords don't match or are empty. Try again."
+                continue
+            fi
+            export LUKS_PASS
+            break
+        done
+    else
+        export ENCRYPT_LUKS="no"
+    fi
+
+    # DE Selection
     if [[ -z "${ENVIRONMENTS[*]:-}" ]]; then
         _error "No desktop environments defined. Aborting."
-        return 1
+        exit 1
     fi
 
-    _info "Choose your desktop environment:"
-    PS3="${COLORS[purple]}Select DE (number): ${COLORS[reset]}"
-    PS3=$'\n> ' # restore a neutral PS3 for later prompts
-    select DE in "${ENVIRONMENTS[@]}"; do
-        if [[ -n "${DE:-}" ]]; then
-            export DE
-            _success "Desktop Environment selected -> ${DE}"
-            break
-        else
-            _warn "Invalid selection. Please try again."
-        fi
+    local -a de_opts=()
+    for e in "${ENVIRONMENTS[@]}"; do
+        de_opts+=("$e" "Desktop Environment")
     done
 
-    # lowercase key for package lookup and assembly
-    DE_KEY="${DE,,}"   # e.g. "GNOME" -> "gnome"
+    DE=$(tui_menu "Desktop Environment" "Choose your desktop environment:" "${de_opts[@]}")
+    if [[ $? -ne 0 ]]; then exit 1; fi
+    export DE
+    DE_KEY="${DE,,}"
 
-    # build final package list (include general APPS if you want, here "Yes" for example)
     assemble_packages "$DE_KEY" "Yes"
 
-    # Write variables to vars.sh safely (values quoted)
-    cat > vars.sh <<-EOL
+    # Write variables to /run/vars.sh safely to keep them in RAM
+    cat > /run/vars.sh <<-EOL
 		# autogenerated by setup_variables
 		export DE="${DE}"
 		export USR="${USR}"
@@ -341,79 +141,18 @@ setup_variables() {
 		export HOSTNAME="${HOSTNAME}"
 		export WIFI="${WIFI}"
 		export DOTFILES="${DOTFILES}"
+		export ROOT_FS="${ROOT_FS}"
+		export ENCRYPT_LUKS="${ENCRYPT_LUKS}"
+		export LUKS_PASS="${LUKS_PASS:-}"
 	EOL
-    chmod 600 vars.sh
+    chmod 600 /run/vars.sh
     # remove in-memory password copy
-    unset PASSWD CONF_PASSWD
+    unset PASSWD CONF_PASSWD LUKS_PASS CONF_LUKS
 
+    clear
     print_summary 2>/dev/null || true
 }
 
-# ---------------------------------------------------------------------------
-# Example: define ENVIRONMENTS before calling setup_variables
-# ENVIRONMENTS=( "i3" "gnome" "plasma" "xfce" )
-# setup_variables
-
-print_summary() {
-    # show header if available
-    header 2>/dev/null || true
-    echo
-
-    # Title
-    printf "%b" "${COLORS[underline]:-}"
-    _info "Summary:-"
-    printf "%b" "${COLORS[reset]:-}"
-    echo
-
-    # Strong warning about root device
-    printf "%b" "${COLORS[bold]:-}${COLORS[red]:-}"
-    printf "The installer will erase all data on the "
-    printf "%b%s%b\n" "${COLORS[yellow]:-}" "${ROOT_DEVICE:-<not selected>}" "${COLORS[reset]:-}"
-
-    # Optional storage partition
-    if [[ -n "${STRG_DEVICE:-}" ]]; then
-        printf "It will use %b%s%b as a storage medium and mount it on %b%s%b\n" \
-            "${COLORS[yellow]:-}" "${STRG_DEVICE}" "${COLORS[reset]:-}" \
-            "${COLORS[yellow]:-}" "/mnt/Storage" "${COLORS[reset]:-}"
-    else
-        _info "No extra storage partition selected."
-    fi
-
-    # Optional Windows partition
-    if [[ -n "${WIN_DEVICE:-}" ]]; then
-        printf "It will use %b%s%b as a Windows partition and mount it on %b%s%b\n" \
-            "${COLORS[yellow]:-}" "${WIN_DEVICE}" "${COLORS[reset]:-}" \
-            "${COLORS[yellow]:-}" "/mnt/Windows" "${COLORS[reset]:-}"
-    else
-        _info "No Windows partition selected."
-    fi
-
-    # Basic info lines
-    printf "Your username will be %b%s%b\n" "${COLORS[yellow]:-}" "${USR:-<not set>}" "${COLORS[reset]:-}"
-    printf "The machine's hostname will be %b%s%b\n" "${COLORS[yellow]:-}" "${HOSTNAME:-<not set>}" "${COLORS[reset]:-}"
-    printf "Your Desktop Environment will be %b%s%b\n" "${COLORS[yellow]:-}" "${DE:-<not set>}" "${COLORS[reset]:-}"
-
-    # Toggles
-    if [[ "${DOTFILES:-No}" == "Yes" ]]; then
-        _warn "Installer will configure dotfiles."
-    else
-        _info "Dotfiles will not be configured."
-    fi
-    echo
-
-    # preview plan to user
-    print_package_plan FINAL_PKGS
-
-    # Confirmation (default No)
-    printf "%b" "${COLORS[purple]:-}Proceed with installation? [y/N]: ${COLORS[reset]:-}"
-    read -r ANS
-    if [[ "${ANS,,}" != "y" ]]; then   # case-insensitive check
-        _error "Installation aborted by user."
-        exit 1
-    fi
-
-    _success "Proceeding with installation..."
-}
 
 # -----------------------------------------------------------
 # Function: configure_pacman
@@ -541,315 +280,6 @@ update_keyring() {
     fi
 }
 
-# ------------------------------------------------------------
-# partition_and_mount, partition_and_mount_uefi, partition_and_mount_bios
-# Purpose: Partition the selected ROOT_DEVICE and mount filesystems at /mnt
-# Notes :
-#  - Requires root
-#  - Uses sgdisk for GPT/UEFI partitioning and sfdisk for a minimal BIOS layout
-#  - Automatically finds created partitions via lsblk (works for nvme/pci names)
-#  - Creates mountpoints: /mnt, /mnt/boot (UEFI), /mnt/Storage, /mnt/Windows (optional)
-#  - Optionally refreshes mirrorlist using reflector if available
-# ------------------------------------------------------------
-
-partition_and_mount() {
-    # Ensure running as root
-    if [[ $EUID -ne 0 ]]; then
-        _error "partition_and_mount must be run as root."
-        return 1
-    fi
-
-    # Validate ROOT_DEVICE
-    if [[ -z "${ROOT_DEVICE:-}" ]]; then
-        _error "ROOT_DEVICE not set. Aborting partition step."
-        return 1
-    fi
-    if [[ ! -b "$ROOT_DEVICE" ]]; then
-        _error "Root device '$ROOT_DEVICE' is not a block device."
-        return 1
-    fi
-
-     # check for required tools
-    for cmd in sgdisk mkfs.fat mkfs.ext4 wipefs partprobe lsblk mount mkdir; do
-        if ! command -v "$cmd" >/dev/null 2>&1; then
-            _error "Required command '$cmd' not found. Install it and retry."
-            return 1
-        fi
-    done
-
-    _info "Detected firmware: checking for UEFI..."
-    if [[ -d /sys/firmware/efi/efivars ]]; then
-        UEFI=y
-        _info "System appears to be UEFI. Running UEFI partitioning."
-        partition_and_mount_uefi || return 1
-    else
-        UEFI=n
-        _info "System appears to be BIOS. Running legacy partitioning."
-        partition_and_mount_bios || return 1
-    fi
-
-     # optional: refresh mirrorlist if reflector is available
-    if command -v reflector >/dev/null 2>&1; then
-        _info "Refreshing mirrorlist with reflector..."
-        reflector --latest 20 --sort rate --save /etc/pacman.d/mirrorlist 2>/dev/null && _success "Mirrorlist updated."
-    else
-        _info "reflector not installed; skipping mirrorlist refresh."
-    fi
-
-    # Record firmware type for later steps
-    # ensure vars.sh exists and contains UEFI value (overwrite or append)
-    if [[ -w ./vars.sh ]]; then
-        # Remove existing UEFI line if present then append
-        sed -i '/^UEFI=/d' ./vars.sh 2>/dev/null || true
-        echo "UEFI=$UEFI" >> ./vars.sh
-    fi
-
-    _success "Partitioning and mount step finished."
-}
-
-# # ---------------- UEFI partitioner: create GPT with EFI + ROOT ------------
-# partition_and_mount_uefi() {
-#     local dev="$ROOT_DEVICE"
-#     local efi_size="512M"   # EFI partition size
-#     local efi_type="ef00"   # GPT type code for EFI System
-#     local label_root="ROOT"
-
-#     _info "Wiping filesystem signatures on ${dev} (this will destroy data!)"
-#     wipefs --all --force "$dev" || {
-#         _warn "wipefs returned non-zero; continuing with caution..."
-#     }
-
-#     _info "Creating GPT layout on ${dev}: EFI ${efi_size} + root (remaining)"
-#     # Create partitions: 1 = EFI, 2 = ROOT (rest of disk)
-#     # sgdisk: -n <partnum>:start:end ; use +size for end
-#     sgdisk --clear --mbrtogpt --zap-all "$dev" >/dev/null 2>&1 || true
-#     sgdisk -o "$dev" >/dev/null 2>&1            # create new GPT
-#     sgdisk -n 1:0:+${efi_size} -t 1:${efi_type} -c 1:"EFI" "$dev" >/dev/null 2>&1
-#     sgdisk -n 2:0:0 -t 2:8300 -c 2:"${label_root}" "$dev" >/dev/null 2>&1
-
-#     # ensure kernel sees new partitions
-#     partprobe "$dev" || sleep 1
-
-#     # detect created partitions robustly (handles nvme names with 'p')
-#     mapfile -t PARTS < <(lsblk -ln -o NAME -r "$dev" | tail -n +2)
-#     if ((${#PARTS[@]} < 2)); then
-#         _error "Failed to detect new partitions on ${dev}."
-#         return 1
-#     fi
-
-#     local efi_part="/dev/${PARTS[0]}"
-#     local root_part="/dev/${PARTS[1]}"
-
-#     _info "Formatting EFI partition ${efi_part} (FAT32) and ROOT ${root_part} (ext4)"
-#     mkfs.fat -F32 "$efi_part" >/dev/null || { _error "mkfs.fat failed on ${efi_part}"; return 1; }
-#     mkfs.ext4 -F -L ROOT "$root_part" >/dev/null || { _error "mkfs.ext4 failed on ${root_part}"; return 1; }
-
-#     # mount hierarchy
-#     _info "Mounting root partition ${root_part} to /mnt"
-#     mkdir -p /mnt
-#     mount "$root_part" /mnt || { _error "Failed to mount ${root_part} to /mnt"; return 1; }
-
-#     _info "Mounting EFI partition ${efi_part} to /mnt/boot"
-#     mkdir -p /mnt/boot
-#     mount "$efi_part" /mnt/boot || { _error "Failed to mount ${efi_part} to /mnt/boot"; return 1; }
-
-#     # optional mounts: storage and windows
-#     if [[ -n "${STRG_DEVICE:-}" ]]; then
-#         if [[ -b "$STRG_DEVICE" ]]; then
-#             _info "Mounting storage device ${STRG_DEVICE} to /mnt/Storage"
-#             mkdir -p /mnt/Storage
-#             mount "$STRG_DEVICE" /mnt/Storage || _warn "Failed to mount ${STRG_DEVICE} to /mnt/Storage"
-#         else
-#             _warn "STRG_DEVICE '${STRG_DEVICE}' is not a block device; skipping Storage mount"
-#         fi
-#     fi
-
-#     if [[ -n "${WIN_DEVICE:-}" ]]; then
-#         if [[ -b "$WIN_DEVICE" ]]; then
-#             _info "Mounting Windows partition ${WIN_DEVICE} to /mnt/Windows"
-#             mkdir -p /mnt/Windows
-#             mount "$WIN_DEVICE" /mnt/Windows || _warn "Failed to mount ${WIN_DEVICE} to /mnt/Windows"
-#         else
-#             _warn "WIN_DEVICE '${WIN_DEVICE}' is not a block device; skipping Windows mount"
-#         fi
-#     fi
-
-#     _success "UEFI partitioning and mounting done."
-# }
-
-# # ---------------- BIOS partitioner: single partition for root -------------
-# partition_and_mount_bios() {
-#     local dev="$ROOT_DEVICE"
-#     local label_root="ROOT"
-
-#     _info "Wiping filesystem signatures on ${dev} (this will destroy data!)"
-#     wipefs --all --force "$dev" || {
-#         _warn "wipefs returned non-zero; continuing with caution..."
-#     }
-
-#     _info "Creating single partition on ${dev} that spans the whole disk (BIOS/legacy)"
-#     # Use sfdisk with a simple layout: one primary partition
-#     printf 'label: dos\nlabel-id: 0x%08x\n, , L\n' "$RANDOM" | sfdisk --wipe always --wipe-partitions always "$dev" >/dev/null 2>&1
-
-#     # ensure kernel sees new partitions
-#     partprobe "$dev" || sleep 1
-
-#     # detect created partitions (should be at index 1)
-#     mapfile -t PARTS < <(lsblk -ln -o NAME -r "$dev" | tail -n +2)
-#     if ((${#PARTS[@]} < 1)); then
-#         _error "Failed to detect new partition on ${dev}."
-#         return 1
-#     fi
-
-#     local root_part="/dev/${PARTS[0]}"
-
-#     _info "Formatting root partition ${root_part} (ext4)"
-#     mkfs.ext4 -F -L "${label_root}" "$root_part" >/dev/null || { _error "mkfs.ext4 failed on ${root_part}"; return 1; }
-
-#     # mount root
-#     _info "Mounting ${root_part} to /mnt"
-#     mkdir -p /mnt
-#     mount "$root_part" /mnt || { _error "Failed to mount ${root_part} to /mnt"; return 1; }
-
-#     # optional mounts: storage and windows
-#     if [[ -n "${STRG_DEVICE:-}" ]]; then
-#         if [[ -b "$STRG_DEVICE" ]]; then
-#             _info "Mounting storage device ${STRG_DEVICE} to /mnt/Storage"
-#             mkdir -p /mnt/Storage
-#             mount "$STRG_DEVICE" /mnt/Storage || _warn "Failed to mount ${STRG_DEVICE} to /mnt/Storage"
-#         else
-#             _warn "STRG_DEVICE '${STRG_DEVICE}' is not a block device; skipping Storage mount"
-#         fi
-#     fi
-
-#     if [[ -n "${WIN_DEVICE:-}" ]]; then
-#         if [[ -b "$WIN_DEVICE" ]]; then
-#             _info "Mounting Windows partition ${WIN_DEVICE} to /mnt/Windows"
-#             mkdir -p /mnt/Windows
-#             mount "$WIN_DEVICE" /mnt/Windows || _warn "Failed to mount ${WIN_DEVICE} to /mnt/Windows"
-#         else
-#             _warn "WIN_DEVICE '${WIN_DEVICE}' is not a block device; skipping Windows mount"
-#         fi
-#     fi
-
-#     _success "BIOS partitioning and mounting done."
-# }
-
-# ---------------- Shared helpers ----------------
-
-# Wipe any existing signatures (non-fatal if wipefs complains)
-_wipe_device() {
-    local dev="$1"
-    _info "Wiping filesystem signatures on ${dev} (this will destroy data!)"
-    wipefs --all --force "$dev" || _warn "wipefs returned non-zero; continuing with caution..."
-}
-
-# Ensure kernel sees new partitions
-_rescan_parts() {
-    local dev="$1"
-    partprobe "$dev" || sleep 1
-}
-
-# Populate global array DETECTED_PARTS with children of a device (handles nvme 'p')
-_detect_parts() {
-    local dev="$1"
-    mapfile -t DETECTED_PARTS < <(lsblk -ln -o NAME -r "$dev" | tail -n +2)
-}
-
-# Mount helper with mkdir -p + error handling
-_mount_to() {
-    local src="$1" dst="$2"
-    _info "Mounting ${src} to ${dst}"
-    mkdir -p "$dst"
-    mount "$src" "$dst" || { _warn "Failed to mount ${src} to ${dst}"; return 1; }
-}
-
-# Format filesystems with consistent messages
-_mkfs_fat32() { local p="$1"; _info "Formatting ${p} (FAT32)"; mkfs.fat -F32 "$p" >/dev/null || { _error "mkfs.fat failed on ${p}"; return 1; }; }
-_mkfs_ext4()  { local p="$1" label="$2"; _info "Formatting ${p} (ext4, label=${label})"; mkfs.ext4 -F -L "$label" "$p" >/dev/null || { _error "mkfs.ext4 failed on ${p}"; return 1; }; }
-
-# Optional mounts block (Storage/Windows)
-_mount_optional_devices() {
-    if [[ -n "${STRG_DEVICE:-}" ]]; then
-        if [[ -b "$STRG_DEVICE" ]]; then
-            _info "Mounting storage device ${STRG_DEVICE} to /mnt/Storage"
-            _mount_to "$STRG_DEVICE" /mnt/Storage || _warn "Failed to mount ${STRG_DEVICE} to /mnt/Storage"
-        else
-            _warn "STRG_DEVICE '${STRG_DEVICE}' is not a block device; skipping Storage mount"
-        fi
-    fi
-
-    if [[ -n "${WIN_DEVICE:-}" ]]; then
-        if [[ -b "$WIN_DEVICE" ]]; then
-            _info "Mounting Windows partition ${WIN_DEVICE} to /mnt/Windows"
-            _mount_to "$WIN_DEVICE" /mnt/Windows || _warn "Failed to mount ${WIN_DEVICE} to /mnt/Windows"
-        else
-            _warn "WIN_DEVICE '${WIN_DEVICE}' is not a block device; skipping Windows mount"
-        fi
-    fi
-}
-
-# ---------------- UEFI partitioner: create GPT with EFI + ROOT ------------
-partition_and_mount_uefi() {
-    local dev="$ROOT_DEVICE"
-    local efi_size="512M"   # EFI partition size
-    local efi_type="ef00"   # GPT type code for EFI System
-    local label_root="ROOT"
-
-    _wipe_device "$dev"
-
-    _info "Creating GPT layout on ${dev}: EFI ${efi_size} + root (remaining)"
-    sgdisk --clear --mbrtogpt --zap-all "$dev" >/dev/null 2>&1 || true
-    sgdisk -o "$dev" >/dev/null 2>&1
-    sgdisk -n 1:0:+${efi_size} -t 1:${efi_type} -c 1:"EFI" "$dev" >/dev/null 2>&1
-    sgdisk -n 2:0:0            -t 2:8300       -c 2:"${label_root}" "$dev" >/dev/null 2>&1
-
-    _rescan_parts "$dev"
-    _detect_parts "$dev"
-    if ((${#DETECTED_PARTS[@]} < 2)); then
-        _error "Failed to detect new partitions on ${dev}."
-        return 1
-    fi
-
-    local efi_part="/dev/${DETECTED_PARTS[0]}"
-    local root_part="/dev/${DETECTED_PARTS[1]}"
-
-    _mkfs_fat32 "$efi_part" || return 1
-    _mkfs_ext4  "$root_part" "${label_root}" || return 1
-
-    _mount_to "$root_part" /mnt || { _error "Failed to mount ${root_part} to /mnt"; return 1; }
-    _mount_to "$efi_part"  /mnt/boot || { _error "Failed to mount ${efi_part} to /mnt/boot"; return 1; }
-
-    _mount_optional_devices
-    _success "UEFI partitioning and mounting done."
-}
-
-# ---------------- BIOS partitioner: single partition for root -------------
-partition_and_mount_bios() {
-    local dev="$ROOT_DEVICE"
-    local label_root="ROOT"
-
-    _wipe_device "$dev"
-
-    _info "Creating single partition on ${dev} that spans the whole disk (BIOS/legacy)"
-    printf 'label: dos\nlabel-id: 0x%08x\n, , L\n' "$RANDOM" | sfdisk --wipe always --wipe-partitions always "$dev" >/dev/null 2>&1
-
-    _rescan_parts "$dev"
-    _detect_parts "$dev"
-    if ((${#DETECTED_PARTS[@]} < 1)); then
-        _error "Failed to detect new partition on ${dev}."
-        return 1
-    fi
-
-    local root_part="/dev/${DETECTED_PARTS[0]}"
-
-    _mkfs_ext4 "$root_part" "${label_root}" || return 1
-    _mount_to "$root_part" /mnt || { _error "Failed to mount ${root_part} to /mnt"; return 1; }
-
-    _mount_optional_devices
-    _success "BIOS partitioning and mounting done."
-}
-
 
 # Simple install_base: minimal, readable, and functional
 install_base() {
@@ -863,7 +293,11 @@ install_base() {
     fi
 
     _info "Installing base packages..."
-    pacstrap /mnt --noconfirm --needed "${BASE[@]}" || { _error "pacstrap failed"; return 1; }
+    local -a extra_base=()
+    [[ "${ROOT_FS}" == "btrfs" ]] && extra_base+=(btrfs-progs)
+    [[ "${ENCRYPT_LUKS}" == "yes" ]] && extra_base+=(cryptsetup)
+
+    pacstrap /mnt --noconfirm --needed "${BASE[@]}" "${extra_base[@]}" || { _error "pacstrap failed"; return 1; }
 
     _info "Generating /mnt/etc/fstab..."
     genfstab -U /mnt > /mnt/etc/fstab || { _error "genfstab failed"; return 1; }
@@ -1005,6 +439,13 @@ prepare_system() {
         _warn "install_cpu_ucode() not defined — skipping microcode install"
     fi
 
+    # Configure initramfs for LUKS
+    if [[ "${ENCRYPT_LUKS:-no}" == "yes" ]]; then
+        _info "Configuring mkinitcpio for LUKS..."
+        sed -i 's/\bblock\b/block encrypt/' /etc/mkinitcpio.conf
+        mkinitcpio -P || _warn "mkinitcpio -P failed"
+    fi
+
     # Install GRUB
     if [[ "${UEFI:-n}" == "y" ]]; then
         _info "Installing GRUB for UEFI systems..."
@@ -1030,6 +471,12 @@ prepare_system() {
     _info "Configuring GRUB defaults..."
     sed -i '/^GRUB_DISABLE_OS_PROBER=/d' /etc/default/grub 2>/dev/null || true
     printf '\nGRUB_DISABLE_OS_PROBER=false\n' >> /etc/default/grub
+    
+    if [[ "${ENCRYPT_LUKS:-no}" == "yes" ]]; then
+        _info "Configuring GRUB cryptdevice and root arguments..."
+        sed -i "s|^GRUB_CMDLINE_LINUX_DEFAULT=\"\(.*\)\"|GRUB_CMDLINE_LINUX_DEFAULT=\"\1 cryptdevice=UUID=${LUKS_UUID}:cryptroot root=/dev/mapper/cryptroot\"|" /etc/default/grub
+        echo "GRUB_ENABLE_CRYPTODISK=y" >> /etc/default/grub
+    fi
 
     # Generate grub config if grub-mkconfig exists
     if command -v grub-mkconfig >/dev/null 2>&1; then
@@ -1449,27 +896,6 @@ enable_services() {
     fi
 }
 
-# ------------------------------------------------------------
-# header
-# Purpose : Clear the screen and print the Arch install banner
-# Notes   : Uses terminal width dynamically (COLUMNS) for centering
-# ------------------------------------------------------------
-header() {
-    clear
-
-    # Safely handle COLUMNS (default to 80 if undefined)
-    local width="${COLUMNS:-80}"
-
-    printf "%${width}s\n" "█████╗ ██████╗  █████╗ ██╗  ██╗      ██╗    ██████╗██╗  ██╗"
-    printf "%${width}s\n" "██╔══██╗██╔══██╗██╔══██╗██║  ██║      ██║   ██╔════╝██║  ██║"
-    printf "%${width}s\n" "███████║██████╔╝██║  ╚═╝███████║█████╗██║   ╚█████╗ ███████║"
-    printf "%${width}s\n" "██╔══██║██╔══██╗██║  ██╗██╔══██║╚════╝██║    ╚═══██╗██╔══██║"
-    printf "%${width}s\n" "██║  ██║██║  ██║╚█████╔╝██║  ██║      ██║██╗██████╔╝██║  ██║"
-    printf "%${width}s\n" "╚═╝  ╚═╝╚═╝  ╚═╝ ╚════╝ ╚═╝  ╚═╝      ╚═╝╚═╝╚═════╝ ╚═╝  ╚═╝"
-    printf "%${width}s\n" "█▄▄ █▄█   ▄▄   ▄▀█ █▀▄ █ ▀█▀ █▄█ ▄▀█ █▀ ▀█▀ █▀█ █▀▄▀█ ▄▀█ █▀█ █▄▄ ▀▀█"
-    printf "%${width}s\n" "█▄█  █         █▀█ █▄▀ █  █   █  █▀█ ▄█  █  █▄█ █ ▀ █ █▀█ █▀▄ █▄█   █"
-    echo
-}
 
 # ------------------------------------------------------------
 # install_dotfiles
@@ -1579,3 +1005,4 @@ EOF
     _success "Dotfiles installation step complete."
     return 0
 }
+
